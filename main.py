@@ -1,44 +1,22 @@
 
-import os
 import re
-import hmac
 import subprocess
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI(title="AMS Nexus Linux Installer")
-
-INSTALLER_TOKEN = os.getenv("INSTALLER_TOKEN", "")
 
 
 class InstallationRequest(BaseModel):
     application: str
 
 
-def verify_token(authorization):
-    if not INSTALLER_TOKEN:
-        raise HTTPException(
-            status_code=500,
-            detail="Installer token is not configured"
-        )
-
-    expected = f"Bearer {INSTALLER_TOKEN}"
-
-    if not authorization or not hmac.compare_digest(
-        authorization, expected
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Unauthorized"
-        )
-
-
 def validate_package_name(application):
     package = application.strip().lower()
 
-    # Accept standard Debian/Ubuntu package names only.
-    # Never pass arbitrary shell commands to the operating system.
+    # Validate Ubuntu package name format.
+    # Prevent arbitrary shell commands and command injection.
     if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", package):
         raise HTTPException(
             status_code=400,
@@ -58,7 +36,6 @@ def execute_command(command, timeout=300):
 
     if result.returncode != 0:
         error = result.stderr or result.stdout
-
         raise RuntimeError(error[-4000:])
 
     return result.stdout
@@ -91,17 +68,51 @@ def health():
     }
 
 
+@app.get("/applications")
+def list_applications():
+    try:
+        result = subprocess.run(
+            ["dpkg-query", "-W", "-f=${binary:Package}\n"],
+            capture_output=True,
+            text=True,
+            timeout=60
+        )
+
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr)
+
+        applications = [
+            package.strip()
+            for package in result.stdout.splitlines()
+            if package.strip()
+        ]
+
+        return {
+            "status": "SUCCESS",
+            "total_installed": len(applications),
+            "applications": applications
+        }
+
+    except subprocess.TimeoutExpired:
+        raise HTTPException(
+            status_code=504,
+            detail="Unable to retrieve installed applications"
+        )
+
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
+
+
 @app.post("/install")
-def install_application(
-    request: InstallationRequest,
-    authorization: str = Header(None)
-):
-    verify_token(authorization)
+def install_application(request: InstallationRequest):
 
     package = validate_package_name(request.application)
 
     try:
-        # Check current installation status
+        # Check whether application is already installed
         if is_package_installed(package):
             return {
                 "application": package,
@@ -110,7 +121,7 @@ def install_application(
                 "message": "Application is already installed"
             }
 
-        # Refresh Ubuntu package repositories
+        # Update Ubuntu package repositories
         execute_command(
             ["apt-get", "update"],
             timeout=180
@@ -131,7 +142,7 @@ def install_application(
         # Verify installation
         if not is_package_installed(package):
             raise RuntimeError(
-                "Installation command completed but verification failed"
+                "Installation completed but verification failed"
             )
 
         return {
@@ -156,16 +167,12 @@ def install_application(
 
 
 @app.post("/uninstall")
-def uninstall_application(
-    request: InstallationRequest,
-    authorization: str = Header(None)
-):
-    verify_token(authorization)
+def uninstall_application(request: InstallationRequest):
 
     package = validate_package_name(request.application)
 
     try:
-        # Check current installation status
+        # Check whether application is installed
         if not is_package_installed(package):
             return {
                 "application": package,
@@ -188,7 +195,7 @@ def uninstall_application(
         # Verify uninstallation
         if is_package_installed(package):
             raise RuntimeError(
-                "Uninstallation command completed but verification failed"
+                "Uninstallation completed but verification failed"
             )
 
         return {
